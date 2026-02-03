@@ -4,6 +4,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
@@ -85,6 +86,7 @@ void app_main(void)
     gpio_int_init();
 
     stmdev_ctx_t dev_ctx;
+    memset(&dev_ctx, 0, sizeof(dev_ctx));
     dev_ctx.write_reg = platform_write;
     dev_ctx.read_reg  = platform_read;
     dev_ctx.mdelay    = platform_mdelay;
@@ -98,6 +100,24 @@ void app_main(void)
         }
     } else {
         ESP_LOGE(TAG, "Failed to read WHO_AM_I");
+    }
+
+    /* Configure sensor: gyro ODR 120Hz, enable SFLP @120Hz, route gyro DRDY to INT2 */
+    int32_t ret;
+    ret = lsm6dsv16x_gy_data_rate_set(&dev_ctx, LSM6DSV16X_ODR_AT_120Hz);
+    if (ret != 0) {
+        ESP_LOGW(TAG, "lsm6dsv16x_gy_data_rate_set failed: %d", ret);
+    }
+    ret = lsm6dsv16x_sflp_data_rate_set(&dev_ctx, LSM6DSV16X_SFLP_120Hz);
+    if (ret != 0) {
+        ESP_LOGW(TAG, "lsm6dsv16x_sflp_data_rate_set failed: %d", ret);
+    }
+    lsm6dsv16x_pin_int_route_t pin_route;
+    memset(&pin_route, 0, sizeof(pin_route));
+    pin_route.drdy_g = 1;
+    ret = lsm6dsv16x_pin_int2_route_set(&dev_ctx, &pin_route);
+    if (ret != 0) {
+        ESP_LOGW(TAG, "lsm6dsv16x_pin_int2_route_set failed: %d", ret);
     }
 
     while (1) {
