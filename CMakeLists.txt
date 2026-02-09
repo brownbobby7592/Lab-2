@@ -1,9 +1,5 @@
-project(Lab-2 VERSION 1.0)
+cmake_minimum_required(VERSION 3.30)
 
-set(CMAKE_C_STANDARD 11)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 
-include_directories(main)
-
-file(GLOB SOURCES "main/*.c")
-
-add_executable(${PROJECT_NAME} ${SOURCES})
+project(Lab-2)
