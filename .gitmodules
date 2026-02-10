@@ -1,0 +1,3 @@
+[submodule "components/lsm6dsv16x"]
+	path = components/lsm6dsv16x
+	url = https://github.com/STMicroelectronics/lsm6dsv16x-pid.git
