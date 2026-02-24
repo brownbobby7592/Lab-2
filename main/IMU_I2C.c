@@ -15,12 +15,18 @@
 #include "driver/gpio.h"
 #include "esp_attr.h"
 #include "lsm6dsv16x_reg.h"
+#include "nvs_flash.h"
+#include "nimble/nimble_port.h"
+#include "host/ble_hs.h"
+#include "services/gap/ble_svc_gap.h"
+#include "services/gatt/ble_svc_gatt.h"
+#include "ble_gatt_svr.h"
 
 static const char *TAG = "IMU_I2C";
 
 #define I2C_PORT           I2C_NUM_0
-#define I2C_SDA_GPIO       GPIO_NUM_9
-#define I2C_SCL_GPIO       GPIO_NUM_8
+#define I2C_SDA_GPIO       GPIO_NUM_8
+#define I2C_SCL_GPIO       GPIO_NUM_9
 #define INT2_GPIO          GPIO_NUM_2
 #define I2C_FREQ_HZ        400000
 #define IMU_I2C_ADDR_7BIT  (LSM6DSV16X_I2C_ADD_H >> 1)
@@ -110,7 +116,9 @@ static void gpio_int_init(void)
 static void i2c_scan(void)
 {
     ESP_LOGI(TAG, "Scanning I2C bus...");
-    for (uint8_t addr = 0x01; addr < 0x7F; addr++) {
+    uint8_t test_addrs[] = {0x6A, 0x6B};
+    for (int i = 0; i < sizeof(test_addrs); i++) {
+        uint8_t addr = test_addrs[i];
         i2c_cmd_handle_t cmd = i2c_cmd_link_create();
         i2c_master_start(cmd);
         i2c_master_write_byte(cmd, (addr << 1) | I2C_MASTER_WRITE, true);
@@ -119,8 +127,76 @@ static void i2c_scan(void)
         i2c_cmd_link_delete(cmd);
         if (ret == ESP_OK) {
             ESP_LOGI(TAG, "Found device at 0x%02X", addr);
+        } else {
+            ESP_LOGI(TAG, "No device at 0x%02X (error: %s)", addr, esp_err_to_name(ret));
         }
     }
+}
+
+static void ble_app_advertise(void);
+
+// BLE event callbacks
+static int ble_gap_event(struct ble_gap_event *event, void *arg) {
+    switch (event->type) {
+    case BLE_GAP_EVENT_CONNECT:
+        ESP_LOGI(TAG, "BLE connected");
+        break;
+    case BLE_GAP_EVENT_DISCONNECT:
+        ESP_LOGI(TAG, "BLE disconnected, reason %d", event->disconnect.reason);
+        ble_app_advertise();
+        break;
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        ESP_LOGI(TAG, "BLE advertise complete");
+        ble_app_advertise();
+        break;
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        ESP_LOGI(TAG, "BLE subscribe event");
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static void ble_app_advertise(void) {
+    struct ble_gap_adv_params adv_params;
+    struct ble_hs_adv_fields fields;
+    const char *name;
+    int rc;
+
+    memset(&fields, 0, sizeof fields);
+    name = ble_svc_gap_device_name();
+    fields.name = (uint8_t *)name;
+    fields.name_len = strlen(name);
+    fields.name_is_complete = 1;
+    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    fields.tx_pwr_lvl = BLE_HS_ADV_TX_PWR_LVL_AUTO;
+    fields.tx_pwr_lvl_is_present = 1;
+
+    rc = ble_gap_adv_set_fields(&fields);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "error setting advertisement data; rc=%d", rc);
+        return;
+    }
+
+    memset(&adv_params, 0, sizeof adv_params);
+    adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
+    adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
+
+    rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER, &adv_params, ble_gap_event, NULL);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "error enabling advertisement; rc=%d", rc);
+        return;
+    }
+}
+
+static void ble_app_on_sync(void) {
+    ble_app_advertise();
+}
+
+static void nimble_host_task(void *param) {
+    nimble_port_run();
+    nimble_port_freertos_deinit();
 }
 
 void app_main(void)
@@ -198,6 +274,32 @@ void app_main(void)
 
     vTaskDelay(pdMS_TO_TICKS(100));
     ESP_LOGI(TAG, "Ready to read sensor data...");
+
+    // Initialize BLE
+    esp_err_t ret_ble = nvs_flash_init();
+    if (ret_ble == ESP_ERR_NVS_NO_FREE_PAGES || ret_ble == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret_ble = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret_ble);
+
+    ret_ble = nimble_port_init();
+    if (ret_ble != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to init NimBLE: %d", ret_ble);
+        return;
+    }
+
+    ble_hs_cfg.sync_cb = ble_app_on_sync;
+    ble_hs_cfg.gatts_register_cb = gatt_svr_register_cb;
+    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+
+    int rc = gatt_svr_init();
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Failed to init GATT server: %d", rc);
+        return;
+    }
+
+    nimble_port_freertos_init(nimble_host_task);
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -320,6 +422,10 @@ void app_main(void)
                  accel_x, accel_y, accel_z,
                  gyro_x, gyro_y, gyro_z,
                  roll, pitch, yaw);
+
+        // Send data via BLE
+        gatt_svr_send_accel_notification(accel_x, accel_y, accel_z);
+        gatt_svr_send_gyro_notification(gyro_x, gyro_y, gyro_z);
 
         sample_counter++;
     }
