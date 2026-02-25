@@ -17,6 +17,7 @@
 #include "lsm6dsv16x_reg.h"
 #include "nvs_flash.h"
 #include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
@@ -91,6 +92,30 @@ static void quaternion_to_euler(float qw, float qx, float qy, float qz, float *r
     float siny_cosp = 2.0f * (qw * qz + qx * qy);
     float cosy_cosp = 1.0f - 2.0f * (qy * qy + qz * qz);
     *yaw = atan2f(siny_cosp, cosy_cosp);
+}
+
+// Convert float to half-precision float (uint16_t)
+static uint16_t float_to_half(float f) {
+    uint32_t x = *(uint32_t*)&f;
+    uint32_t sign = (x >> 31) & 0x1;
+    uint32_t exp = (x >> 23) & 0xFF;
+    uint32_t mant = x & 0x7FFFFF;
+
+    if (exp == 0xFF) { // Inf or NaN
+        return (uint16_t)((sign << 15) | 0x7C00 | (mant ? 0x3FF : 0));
+    } else if (exp == 0) { // Denormal
+        return (uint16_t)(sign << 15);
+    } else {
+        exp -= 127;
+        exp += 15;
+        if (exp >= 31) { // Overflow to Inf
+            return (uint16_t)((sign << 15) | 0x7C00);
+        } else if (exp <= 0) { // Underflow to 0
+            return (uint16_t)(sign << 15);
+        } else {
+            return (uint16_t)((sign << 15) | (exp << 10) | (mant >> 13));
+        }
+    }
 }
 
 static void IRAM_ATTR int2_isr_handler(void *arg)
@@ -424,8 +449,25 @@ void app_main(void)
                  roll, pitch, yaw);
 
         // Send data via BLE
-        gatt_svr_send_accel_notification(accel_x, accel_y, accel_z);
-        gatt_svr_send_gyro_notification(gyro_x, gyro_y, gyro_z);
+        // Pack IMU data into 33-byte binary packet
+        uint8_t packet[33];
+        packet[0] = 0xAA;
+        packet[1] = 0xAA;
+        packet[2] = 0xAA;
+        uint32_t counter = sample_counter;
+        memcpy(packet + 3, &counter, 4);
+        memcpy(packet + 7, &timestamp, 8);
+        memcpy(packet + 15, acceleration_raw, 6); // 3 int16 accel raw
+        memcpy(packet + 21, gyro_raw, 6); // 3 int16 gyro raw
+        uint16_t qx_half = float_to_half(qx);
+        uint16_t qy_half = float_to_half(qy);
+        uint16_t qz_half = float_to_half(qz);
+        memcpy(packet + 27, &qx_half, 2);
+        memcpy(packet + 29, &qy_half, 2);
+        memcpy(packet + 31, &qz_half, 2);
+
+        int ble_rc = gatt_svr_send_imu_notification(packet);
+        ESP_LOGD(TAG, "BLE notify attempt #%u: rc=%d", sample_counter, ble_rc);
 
         sample_counter++;
     }
