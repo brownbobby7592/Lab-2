@@ -9,5 +9,7 @@
 void gatt_svr_register_cb(struct ble_gatt_register_ctxt *ctxt, void *arg);
 int gatt_svr_init(void);
 int gatt_svr_send_imu_notification(uint8_t data[33]);
+void gatt_svr_set_conn_handle(uint16_t conn_handle);
+void gatt_svr_clear_conn_handle(void);
 
 #endif // BLE_GATT_SVR_H

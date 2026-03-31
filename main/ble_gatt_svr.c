@@ -13,6 +13,7 @@ static const ble_uuid128_t imu_data_chr_uuid = BLE_UUID128_INIT(IMU_DATA_CHR_UUI
 
 static uint16_t imu_data_val_handle;
 static uint8_t imu_data_buffer[33];  // Buffer to hold current IMU data packet
+static uint16_t imu_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 
 static int gatt_svr_chr_access(uint16_t conn_handle, uint16_t attr_handle,
                                struct ble_gatt_access_ctxt *ctxt, void *arg) {
@@ -96,10 +97,35 @@ int gatt_svr_init(void) {
     return 0;
 }
 
+void gatt_svr_set_conn_handle(uint16_t conn_handle) {
+    imu_conn_handle = conn_handle;
+}
+
+void gatt_svr_clear_conn_handle(void) {
+    imu_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+}
+
 int gatt_svr_send_imu_notification(uint8_t data[33]) {
     memcpy(imu_data_buffer, data, 33);
 
-    // Let NimBLE notify all subscribed clients (CCCD managed by stack)
+    if (imu_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(imu_data_buffer, sizeof(imu_data_buffer));
+        if (om == NULL) {
+            ESP_LOGE(TAG, "Failed to allocate mbuf for notification");
+            return BLE_HS_ENOMEM;
+        }
+
+        int rc = ble_gatts_notify_custom(imu_conn_handle, imu_data_val_handle, om);
+        if (rc == 0) {
+            ESP_LOGD(TAG, "Direct notification sent");
+            return 0;
+        }
+
+        ESP_LOGD(TAG, "Direct notification rc=%d, falling back to chr_updated", rc);
+    }
+
+    // Refresh characteristic value so clients that perform READ can fetch latest packet,
+    // and let NimBLE notify subscribed clients (CCCD managed by stack).
     ble_gatts_chr_updated(imu_data_val_handle);
     ESP_LOGD(TAG, "IMU characteristic updated");
     return 0;
